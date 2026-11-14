@@ -2,6 +2,7 @@
 """Compile the production device tree parser and check the window properties of /chosen."""
 import ctypes
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -145,5 +146,22 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     assert not parse_all(node('device-tree', children=[node('chosen', [size, table], [node('memory-map', [floor])])]))[0], 'floor in memory-map'
     assert not parse_all(node('device-tree', children=[node('chosen', [size, table, floor]), node('chosen', [floor])]))[0], 'second chosen node'
     assert not parse_all(chosen(size, floor))[0], 'a floor without the table'
+
+    # The entry above applies AdtWindowConsistent itself. Boot is compiled only by the firmware build, so where the floor
+    # goes from the parse is read from its source: a floor without the table is refused right after the parse (before the
+    # single-run window, which has no floor, can be chosen), and the window with excluded ranges is selected with the floor.
+    def body(name):
+        start = source.index(f'\n{name} (')
+        return source[start:source.index('\n}\n', start)]
+
+    boot, span = body('Boot'), body('AllocateSpan')
+    consistent = 'if (!AdtWindowConsistent (WindowFloor, ExcludedOffset)) { Status = EFI_COMPROMISED_DATA; goto Fail; }'
+    assert boot.count(consistent) == 1, 'Boot refuses a floor without the table'
+    assert boot.index('if (!AdtNode (Tree, TreeSize,') < boot.index(consistent) < boot.index('AllocateWindow ('), 'right after the parse'
+    assert boot.count('AllocateSpan (') == 1, 'one window with excluded ranges'
+    assert 'AllocateSpan (&Kernel, WindowSize, WindowFloor, HeadSize, &Address)' in boot, 'Boot passes the floor on'
+    selection = re.findall(r'DarwinWindowStart \(([^;]*)\);', span)
+    assert len(selection) == 1 and [argument.strip() for argument in selection[0].split(',')][7] == 'WindowFloor', \
+        'AllocateSpan selects the window with the floor'
     print(f'PASS: window size, floor, excluded-range table and loader input record of /chosen, '
-          f'{len(refused) + 4 + len(refused_records) + 3 + len(refused_floors) + 6} refusal cases')
+          f'{len(refused) + 4 + len(refused_records) + 3 + len(refused_floors) + 6} refusal cases, the floor through Boot')
