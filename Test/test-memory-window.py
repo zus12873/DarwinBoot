@@ -50,14 +50,17 @@ def reference_exclusions(descriptors, base, size):
     return out
 
 
-def reference_start(descriptors, offset, head, size):
+def reference_start(descriptors, offset, head, size, floor=0):
     best = None
     free = usable_ranges(descriptors, {FREE})
     for kind, start, length in descriptors:
         if kind != FREE or not length:
             continue
+        end, start = start + length, max(start, floor)
+        if start >= end:
+            continue
         candidate = ((start + BLOCK - 1) & ~(BLOCK - 1)) + offset
-        if candidate >= start + length or not any(a <= candidate and candidate + head <= b for a, b in free):
+        if candidate >= end or not any(a <= candidate and candidate + head <= b for a, b in free):
             continue
         usable = size - sum(length for _, length in reference_exclusions(descriptors, candidate, size))
         if best is None or (usable, -candidate) > (best[1], -best[0]):
@@ -86,9 +89,9 @@ typedef struct { UINT32 Type; UINT64 PhysicalStart; UINT64 VirtualStart; UINT64 
 static UINT64 ReadUnaligned64(const UINT64 *p) { UINT64 v; memcpy(&v, p, 8); return v; }
 static void WriteUnaligned64(UINT64 *p, UINT64 v) { memcpy(p, &v, 8); }
 #include "MemoryWindow.h"
-UINT64 start(const void *map, size_t size, size_t stride, UINT64 offset, UINT64 head, UINT64 window,
+UINT64 start(const void *map, size_t size, size_t stride, UINT64 offset, UINT64 head, UINT64 window, UINT64 floor,
              UINT64 skip_usable, UINT64 skip_address, UINT64 *usable) {
-  return DarwinWindowStart(map, size, stride, 0x200000, offset, head, window, skip_usable, skip_address, usable);
+  return DarwinWindowStart(map, size, stride, 0x200000, offset, head, window, floor, skip_usable, skip_address, usable);
 }
 size_t exclusions(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table,
                   size_t capacity, UINT64 *excluded) {
@@ -108,7 +111,7 @@ size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64
     lib = ctypes.CDLL(str(library))
     u64, size_t = ctypes.c_uint64, ctypes.c_size_t
     lib.start.restype = u64
-    lib.start.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, u64, u64, u64, ctypes.POINTER(u64)]
+    lib.start.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, u64, u64, u64, u64, ctypes.POINTER(u64)]
     lib.exclusions.restype = size_t
     lib.exclusions.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, ctypes.c_char_p, size_t, ctypes.POINTER(u64)]
     lib.run_end.restype = u64
@@ -116,10 +119,10 @@ size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64
     lib.reserve.restype = u64
     lib.reserve.argtypes = [u64]
 
-    def start(descriptors, offset, head, size, skip=(MAX, 0)):
-        """(address, usable bytes); skip is the (usable bytes, address) of the start to rank after."""
+    def start(descriptors, offset, head, size, skip=(MAX, 0), floor=0):
+        """(address, usable bytes); skip is the (usable bytes, address) of the start to rank after; no start lies below floor."""
         blob, usable = pack(descriptors), u64()
-        address = lib.start(blob, len(blob), STRIDE, offset, head, size, skip[0], skip[1], ctypes.byref(usable))
+        address = lib.start(blob, len(blob), STRIDE, offset, head, size, floor, skip[0], skip[1], ctypes.byref(usable))
         return address, usable.value
 
     def exclusions(descriptors, base, size, capacity):
@@ -185,6 +188,34 @@ size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64
     # A descriptor whose size leaves the address space is ignored.
     assert run_end([(FREE, 0x1000, MAX & ~0xfff)], False, 0x1000, 0x3000) == 0x1000
 
+    # The 12 GiB unit once the firmware's table lists bank 1 to its top: the three free runs of bank 1 (the boot loader
+    # gives neither 0x8B9D00000..0x8B9F00000 nor 0x8BBD00000..0x8C0000000), firmware allocations in the top 256 MiB and
+    # the free pieces of the low bank. Without a floor the window moves to the run with the most free memory.
+    sheng12 = [
+        (FREE, 0x880000000, 0x39D00000), (FREE, 0x8B9F00000, 0x01E00000), (FREE, 0x8C0000000, 0x230000000),
+        (BS_DATA, 0xAF0000000, 0x04000000), (FREE, 0xAF4000000, 0x03000000), (RT_DATA, 0xAF7000000, 0x00100000),
+        (FREE, 0xAF7100000, 0x00F00000), (LOADER_DATA, 0xAF8000000, 0x02000000), (RT_CODE, 0xAFA000000, 0x00200000),
+        (BS_CODE, 0xAFA200000, 0x05E00000),
+        (FREE, 0xBAB00000, 0x0D1C0000), (FREE, 0xC7CC0000, 0x05040000), (FREE, 0xCCF80000, 0x0B080000), (FREE, 0xE671D000, 0x190E3000),
+    ]
+    args = (0x4000, 0x11000000, 0x180000000)
+    assert start(sheng12, *args) == (0x8C0004000, 0x180000000)
+    # A floor: the window is the top 6 GiB, and the kernel can adopt the 4 GiB below it.
+    assert start(sheng12, *args, floor=0x980000000) == (0x980004000, 0x175EFC000)
+    # A floor inside a block: the next block boundary, never below the floor.
+    assert start(sheng12, *args, floor=0x980001000) == (0x980204000, 0x175CFC000)
+    # A floor below all memory changes nothing.
+    assert start(sheng12, *args, floor=0x1000) == start(sheng12, *args)
+    # No free run at or above the floor holds the head: no window, and none below the floor instead.
+    for nothing in (0xAF0000000, 0xB00000000, MAX):
+        assert start(sheng12, *args, floor=nothing) == (0, 0), hex(nothing)
+    found = start(sheng12, *args, floor=0x980000000)
+    assert start(sheng12, *args, skip=(found[1], found[0]), floor=0x980000000) == (0, 0)
+    # A firmware allocation at the floor moves the window up, not down.
+    held = [entry for entry in sheng12 if entry[1] != 0x8C0000000] + [
+        (FREE, 0x8C0000000, 0xC0000000), (RT_DATA, 0x980000000, 0x00400000), (FREE, 0x980400000, 0x16FC00000)]
+    assert start(held, *args, floor=0x980000000) == (0x980404000, 0x175AFC000)
+
     # A table smaller than the number of ranges joins the neighbours with the least usable memory between them.
     for capacity in (3, 2, 1):
         small = exclusions(sheng, address, window, capacity)
@@ -226,4 +257,22 @@ size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64
         # The head is never given up: joining only ever spans from one excluded range to the next.
         if expected:
             assert small[0][0] == expected[0][0]
-    print('PASS: window start by usable memory, excluded-range table, table overflow, 400 random maps against the model')
+    # Random maps with a floor at or inside one of their ranges.
+    random.seed(20261114)
+    for round_ in range(400):
+        descriptors, cursor = [], 0x80000000 + random.randrange(0, 64) * 0x1000
+        for _ in range(random.randrange(1, 40)):
+            cursor += random.choice([0, 0, 0, 0x1000, 0x200000, 0x4000000])
+            length = random.choice([0x1000, 0x3000, 0x200000, 0x600000, 0x1000000, 0x8000000])
+            descriptors.append((random.choice([FREE, FREE, FREE, LOADER_CODE, LOADER_DATA, BS_CODE, BS_DATA, RT_DATA, RESERVED, ACPI_NVS]),
+                                cursor, length))
+            cursor += length
+        random.shuffle(descriptors)
+        size = random.choice([0x10000000, 0x20000000, 0x40000000])
+        offset, head = random.choice([0, 0x4000, 0x1ff000]), random.choice([0x1000, 0x200000, 0x2000000])
+        _, base, length = random.choice(descriptors)
+        floor = random.choice([0, base, base + 0x1000, base + (length // 2 & ~0xfff), base + length])
+        got = start(descriptors, offset, head, size, floor=floor)
+        assert got == reference_start(descriptors, offset, head, size, floor), (round_, hex(floor), hex(got[0]))
+        assert not got[0] or got[0] >= floor, (round_, hex(floor), hex(got[0]))
+    print('PASS: window start by usable memory, window floor, excluded-range table, table overflow, 800 random maps against the model')

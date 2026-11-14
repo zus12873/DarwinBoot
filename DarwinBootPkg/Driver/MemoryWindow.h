@@ -111,6 +111,10 @@ DarwinWindowUsable (CONST VOID *Map, UINTN MapSize, UINTN Stride, UINT64 Base, U
 // link address requires (Offset inside a Block), ranked by the usable memory inside the window, then by the lower
 // address. Only starts ranked after (SkipUsable, SkipAddress) count, so a caller whose allocation at one start
 // failed can ask for the next; MAX_UINT64 as SkipUsable ranks before every start. Returns 0 when there is none.
+//
+// No start lies below Floor: only the part of a free run at or above it offers a start, so a floor inside a run
+// is itself the lowest address considered. A board whose kernel adopts memory below the window, and none above
+// it, places the window at the top of a bank this way. 0 is no floor.
 STATIC
 UINT64
 DarwinWindowStart (
@@ -121,6 +125,7 @@ DarwinWindowStart (
   UINT64      Offset,
   UINT64      Head,
   UINT64      Size,
+  UINT64      Floor,
   UINT64      SkipUsable,
   UINT64      SkipAddress,
   UINT64      *Usable
@@ -137,8 +142,9 @@ DarwinWindowStart (
   *Usable = 0;
   if ((Head == 0) || (Head > Size)) { return 0; }
   for (Index = 0; Index + Stride <= MapSize; Index += Stride) {
-    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index), TRUE, &Start, &End) ||
-        (Start > MAX_UINT64 - 2 * Block)) { continue; }
+    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index), TRUE, &Start, &End)) { continue; }
+    if (Start < Floor) { Start = Floor; }
+    if ((Start >= End) || (Start > MAX_UINT64 - 2 * Block)) { continue; }
     Candidate = ((Start + Block - 1) & ~(Block - 1)) + Offset;
     if ((Candidate >= End) || (Candidate > MAX_UINT64 - Size) ||
         (DarwinRunEnd (Map, MapSize, Stride, TRUE, Candidate, Candidate + Head) != Candidate + Head)) { continue; }
