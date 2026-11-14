@@ -286,7 +286,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
 
 STATIC
 BOOLEAN
-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
+AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, UINT64 *WindowFloor, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
 {
   UINT32 Properties;
   UINT32 Children;
@@ -298,6 +298,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   UINTN  AddonCandidate;
   UINTN  PolicyCandidate;
   UINTN  MemoryCandidate;
+  UINTN  FloorCandidate;
   UINTN  ExcludedCandidate;
   UINTN  ExcludedLength;
   UINTN  InputsCandidate;
@@ -311,6 +312,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   AddonCandidate = MAX_UINTN;
   PolicyCandidate = MAX_UINTN;
   MemoryCandidate = MAX_UINTN;
+  FloorCandidate = MAX_UINTN;
   ExcludedCandidate = MAX_UINTN;
   ExcludedLength = 0;
   InputsCandidate = MAX_UINTN;
@@ -355,6 +357,11 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
       MemoryCandidate = *Offset;
     }
+    // The lowest address the window may start at (MemoryWindow.h DarwinWindowStart): one 64-bit value, 0 for none.
+    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-floor") == 0) {
+      if ((FloorCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+      FloorCandidate = *Offset;
+    }
     // The table the loader fills with the ranges of the window XNU must not use (MemoryWindow.h): empty pairs.
     if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-excluded") == 0) {
       if ((ExcludedCandidate != MAX_UINTN) || (Length < 16) || (Length & 15) ||
@@ -397,6 +404,10 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
     *WindowSize = U64 (Data + MemoryCandidate);
     if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
   }
+  if (FloorCandidate != MAX_UINTN) {
+    if ((Path != 1) || (*WindowFloor != 0)) { return FALSE; }
+    *WindowFloor = U64 (Data + FloorCandidate);
+  }
   if (ExcludedCandidate != MAX_UINTN) {
     if ((Path != 1) || (*ExcludedOffset != MAX_UINTN)) { return FALSE; }
     *ExcludedOffset = ExcludedCandidate;
@@ -408,9 +419,18 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
   }
   if (Children > (Size - *Offset) / 8) { return FALSE; }
   for (Index = 0; Index < Children; Index++) {
-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
+    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, WindowFloor, KeepPacked, ExcludedOffset, ExcludedCapacity, InputsOffset)) { return FALSE; }
   }
   return TRUE;
+}
+
+// A floor is honoured by the window with excluded ranges only (AllocateSpan). The single-run window of a tree
+// without the table has no floor; such a tree is refused, so the window never lies below a floor the tree asks for.
+STATIC
+BOOLEAN
+AdtWindowConsistent (UINT64 WindowFloor, UINTN ExcludedOffset)
+{
+  return (WindowFloor == 0) || (ExcludedOffset != MAX_UINTN);
 }
 
 STATIC
@@ -594,11 +614,11 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
 }
 
 // The window of a kernel that accepts excluded ranges (MemoryWindow.h): the start with the most usable memory
-// inside WindowSize bytes. Only the head is allocated. The rest of the window is whatever the final memory map
-// leaves usable, so the firmware keeps the memory it needs until ExitBootServices.
+// inside WindowSize bytes, at or above WindowFloor. Only the head is allocated. The rest of the window is whatever
+// the final memory map leaves usable, so the firmware keeps the memory it needs until ExitBootServices.
 STATIC
 EFI_STATUS
-AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address)
+AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 WindowFloor, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address)
 {
   EFI_MEMORY_DESCRIPTOR *Map;
   EFI_STATUS            Status;
@@ -621,7 +641,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
   SkipAddress = 0;
   for (;;) {
     Candidate = DarwinWindowStart (Map, Size, Stride, BLOCK_SIZE, Kernel->Base & (BLOCK_SIZE - 1), HeadSize, WindowSize,
-                                   0, SkipUsable, SkipAddress, &Usable);
+                                   WindowFloor, SkipUsable, SkipAddress, &Usable);
     if (Candidate == 0) { Status = EFI_OUT_OF_RESOURCES; break; }
     SkipUsable = Usable;
     SkipAddress = Candidate;
@@ -629,7 +649,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
   }
   if (EFI_ERROR (Status)) {
-    UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx HEAD %lx", WindowSize, HeadSize);
+    UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx HEAD %lx FLOOR %lx", WindowSize, HeadSize, WindowFloor);
     DiagDraw (Line, 0);
   }
   FreePool (Map);
@@ -788,6 +808,7 @@ Boot (
   UINT64                          TreeAddress;
   UINT64                          Used;
   UINT64                          WindowSize;
+  UINT64                          WindowFloor;
   UINT64                          RamdiskAddress;
   UINTN                           RamdiskOffset;
   UINTN                           RamdiskBytes;
@@ -885,6 +906,7 @@ Boot (
   AddonOffset = MAX_UINTN;
   PolicyOffset = MAX_UINTN;
   WindowSize = 0;
+  WindowFloor = 0;
   KeepPacked = FALSE;
   ExcludedOffset = MAX_UINTN;
   ExcludedCapacity = 0;
@@ -892,7 +914,8 @@ Boot (
   OutsideOffset = MAX_UINTN;
   OutsideCapacity = 0;
   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &WindowFloor, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+  if (!AdtWindowConsistent (WindowFloor, ExcludedOffset)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
@@ -963,7 +986,7 @@ Boot (
   } else {
     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
-    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+    Status = AllocateSpan (&Kernel, WindowSize, WindowFloor, HeadSize, &Address);
     Allocated = HeadSize;
   }
   if (EFI_ERROR (Status)) { goto Fail; }
@@ -1032,6 +1055,7 @@ Boot (
   if (EFI_ERROR (Status)) { goto Fail; }
   Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+  if (WindowFloor != 0) { Print (L"DARWINBOOT: window floor=0x%lx start=0x%lx\n", WindowFloor, (UINT64)Address); }
   if (OutsideOffset != MAX_UINTN) {
     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
     OutsideCount = DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,
