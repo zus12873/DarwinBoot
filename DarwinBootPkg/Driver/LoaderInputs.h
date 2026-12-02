@@ -75,16 +75,29 @@ DarwinHobValue (CONST UINT8 *Hob, UINTN Limit, CONST UINT8 *Guid, UINT64 *Value)
 
 // The bytes of a HOB list, from the end address its first HOB (the hand-off information table) records. Zero
 // when the list does not begin with that table or the address does not follow it within Limit bytes.
+// Mu_Basecore CoreInitializeGcdServices() relocates the HOB list via AllocateCopyPool() without rewriting
+// PhitHob->EfiEndOfHobList, leaving EfiEndOfHobList at the original SEC address while EfiMemoryBottom keeps
+// the original list base and EfiFreeMemoryBottom == EfiEndOfHobList + 8. Recover the exact size in that case.
 STATIC
 UINTN
 DarwinHobListSize (CONST UINT8 *Hob, UINT64 Address, UINT64 Limit)
 {
   UINT64  End;
+  UINT64  Bottom;
+  UINT64  FreeBottom;
 
-  if ((ReadUnaligned16 ((CONST UINT16 *)Hob) != 1) || (ReadUnaligned16 ((CONST UINT16 *)(Hob + 2)) < 56)) { return 0; }
+  if ((Limit < 64) || (ReadUnaligned16 ((CONST UINT16 *)Hob) != 1) || (ReadUnaligned16 ((CONST UINT16 *)(Hob + 2)) < 56)) { return 0; }
   End = ReadUnaligned64 ((CONST UINT64 *)(Hob + 48));
-  if ((End < Address) || (End - Address < 56) || (End - Address > Limit - 8)) { return 0; }
-  return (UINTN)(End - Address + 8);
+  if ((End >= Address) && (End - Address >= 56) && (End - Address <= Limit - 8)) {
+    return (UINTN)(End - Address + 8);
+  }
+  Bottom = ReadUnaligned64 ((CONST UINT64 *)(Hob + 24));
+  FreeBottom = ReadUnaligned64 ((CONST UINT64 *)(Hob + 40));
+  if ((Bottom != 0) && (End <= MAX_UINT64 - 8) && (FreeBottom == End + 8) &&
+      (End >= Bottom) && (End - Bottom >= 56) && (End - Bottom <= Limit - 8)) {
+    return (UINTN)(End - Bottom + 8);
+  }
+  return 0;
 }
 
 STATIC

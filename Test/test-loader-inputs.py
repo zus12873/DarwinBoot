@@ -252,6 +252,23 @@ size_t record_size(void) { return sizeof(DARWIN_LOADER_INPUT); }
     struct.pack_into('<H', broken, 58, 0x4000)  # a HOB that leaves the list
     assert hob_value(bytes(broken)) is None
 
+    # Relocated HOB list (Mu_Basecore CoreInitializeGcdServices AllocateCopyPool without rewriting EfiEndOfHobList):
+    # EfiMemoryBottom keeps the original SEC base (0xBAB00000), EfiEndOfHobList keeps original end, and
+    # EfiFreeMemoryBottom == EfiEndOfHobList + 8, while Address is the relocated pool address (e.g. 0xC7CB8000 / 0xAFFF8000).
+    orig_base = 0xBAB00000
+    reloc = bytearray(hob_list(orig_base, [(3, bytes(40)), (4, GUID + struct.pack('<Q', 0xAB5FE000))]))
+    orig_end = struct.unpack_from('<Q', reloc, 48)[0]
+    struct.pack_into('<Q', reloc, 16, orig_base + 0x0D1C0000)  # EfiMemoryTop
+    struct.pack_into('<Q', reloc, 24, orig_base)               # EfiMemoryBottom
+    struct.pack_into('<Q', reloc, 32, orig_base + 0x0D1C0000)  # EfiFreeMemoryTop
+    struct.pack_into('<Q', reloc, 40, orig_end + 8)            # EfiFreeMemoryBottom
+    assert hob_value(bytes(reloc), address=0xC7CB8000) == 0xAB5FE000, 'relocated above original SEC base'
+    assert hob_value(bytes(reloc), address=0xAFFFF8000) == 0xAB5FE000, 'relocated to high bank'
+    assert hob_value(bytes(reloc), address=0xC7CB8000, limit=64) is None, 'relocated list longer than limit'
+    bad_reloc = bytearray(reloc)
+    struct.pack_into('<Q', bad_reloc, 40, orig_end + 16)       # EfiFreeMemoryBottom != EfiEndOfHobList + 8
+    assert hob_value(bytes(bad_reloc), address=0xC7CB8000) is None, 'mismatched FreeMemoryBottom rejected'
+
     # --- The first-stage loader's device tree ---
     def initrd(blob):
         start, end = u64(), u64()
