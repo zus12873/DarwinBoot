@@ -66,7 +66,7 @@ static void WriteUnaligned64(UINT64 *p, UINT64 v) { memcpy(p, &v, 8); }
 size_t outside(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table, size_t capacity, UINT64 *bytes) {
   return DarwinOutsideRanges(map, size, stride, base, window, 0x10000, 0x100000, table, capacity, bytes);
 }
-UINT64 unused_start(const void *m, size_t s, size_t t) { UINT64 u; return DarwinWindowStart(m, s, t, 0x200000, 0, 1, 1, MAX_UINT64, 0, &u) + DarwinWindowUsable(m, s, t, 0, 0) + DARWIN_WINDOW_RESERVE(0); }
+UINT64 unused_start(const void *m, size_t s, size_t t) { UINT64 u; return DarwinWindowStart(m, s, t, 0x200000, 0, 1, 1, 0, MAX_UINT64, 0, &u) + DarwinWindowUsable(m, s, t, 0, 0) + DARWIN_WINDOW_RESERVE(0); }
 size_t unused_exclusions(const void *m, size_t s, size_t t, UINT8 *table, UINT64 *e) { return DarwinWindowExclusions(m, s, t, 0, 0, table, 0, e); }
 ''')
     library = work / 'outside.dylib'

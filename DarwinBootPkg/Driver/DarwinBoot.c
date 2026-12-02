@@ -621,7 +621,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
   SkipAddress = 0;
   for (;;) {
     Candidate = DarwinWindowStart (Map, Size, Stride, BLOCK_SIZE, Kernel->Base & (BLOCK_SIZE - 1), HeadSize, WindowSize,
-                                   SkipUsable, SkipAddress, &Usable);
+                                   0, SkipUsable, SkipAddress, &Usable);
     if (Candidate == 0) { Status = EFI_OUT_OF_RESOURCES; break; }
     SkipUsable = Usable;
     SkipAddress = Candidate;
