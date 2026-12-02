@@ -32,11 +32,12 @@ static UINT32 U32(const void *p) { UINT32 v; memcpy(&v, p, 4); return v; }
 static UINT64 U64(const void *p) { UINT64 v; memcpy(&v, p, 8); return v; }
 '''
 entry = '''
-int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
+int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs, UINT64 *floor) {
   UINTN at = 0, ramdisk = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
   BOOLEAN packed = FALSE;
-  *window = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
-  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, &packed, excluded, capacity, inputs) && at == size;
+  *window = 0; *floor = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
+  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, floor, &packed, excluded, capacity, inputs) &&
+         at == size && AdtWindowConsistent(*floor, *excluded);
 }
 '''
 
@@ -56,12 +57,16 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
                     '-I', str(driver), str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)
     lib = ctypes.CDLL(str(work / 'parser.dylib'))
     lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
-                          ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                          ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
+                          ctypes.POINTER(ctypes.c_uint64)]
 
     def parse_all(tree):
+        """(accepted, window size, offset of the excluded table, its capacity, offset of the input records, window floor)"""
         window, excluded, capacity, inputs = ctypes.c_uint64(), ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_size_t()
-        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(excluded), ctypes.byref(capacity), ctypes.byref(inputs))
-        return bool(ok), window.value, excluded.value, capacity.value, inputs.value
+        floor = ctypes.c_uint64()
+        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(excluded), ctypes.byref(capacity), ctypes.byref(inputs),
+                       ctypes.byref(floor))
+        return bool(ok), window.value, excluded.value, capacity.value, inputs.value, floor.value
 
     def parse(tree):
         return parse_all(tree)[:4]
@@ -102,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     record = ('darwinboot-loader-inputs', bytes(64))
     assert parse_all(chosen(size))[4] == none
     for tree in (chosen(record), chosen(size, table, record), chosen(record, size, table)):
-        ok, _, _, _, offset = parse_all(tree)
+        ok, _, _, _, offset, _ = parse_all(tree)
         assert ok and tree[offset - 36:offset - 36 + 25] == b'darwinboot-loader-inputs\0'
         assert struct.unpack_from('<I', tree, offset - 4)[0] == 64 and offset + 64 <= len(tree)
     assert parse_all(chosen(size, table, record))[:4] == parse(chosen(size, table)), 'the record changes no other result'
@@ -115,5 +120,30 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     assert not parse_all(chosen(size, record, record))[0], 'duplicate record'
     assert not parse_all(node('device-tree', [record], [node('chosen', [size])]))[0], 'record in the root node'
     assert not parse_all(node('device-tree', children=[node('chosen', [size], [node('memory-map', [record])])]))[0], 'record in memory-map'
-    print(f'PASS: window size, excluded-range table and loader input record of /chosen, '
-          f'{len(refused) + 4 + len(refused_records) + 3} refusal cases')
+
+    # The floor of the window: one 64-bit value in /chosen. 0 is no floor; any other value needs the table, since the
+    # single-run window has no floor.
+    floor = ('darwinboot-memory-floor', struct.pack('<Q', 0x980000000))
+    assert parse_all(chosen(size, table))[5] == 0
+    assert parse_all(chosen(size, table, floor)) == parse_all(chosen(size, table))[:5] + (0x980000000,)
+    for tree in (chosen(floor, size, table), chosen(table, floor, size)):
+        ok, window, offset, capacity, inputs, value = parse_all(tree)
+        assert (ok, window, capacity, inputs, value) == (True, 0x180000000, 2, none, 0x980000000)
+        assert tree[offset - 36:offset - 36 + 27] == b'darwinboot-memory-excluded\0', 'the table is found behind or in front of the floor'
+    zero = ('darwinboot-memory-floor', bytes(8))
+    assert parse_all(chosen(size, table, zero))[::5] == (True, 0)
+    assert parse_all(chosen(size, zero))[::5] == (True, 0), 'no floor needs no table'
+    # A floor inside a 2 MiB block is passed on as it is: the window selection aligns the start.
+    assert parse_all(chosen(size, table, ('darwinboot-memory-floor', struct.pack('<Q', 0x980001000))))[::5] == (True, 0x980001000)
+    refused_floors = {'empty': bytes(0), 'half a value': bytes(4), 'a value and a half': bytes(12),
+                      'two values': struct.pack('<QQ', 0x980000000, 0)}
+    for name, value in refused_floors.items():
+        assert not parse_all(chosen(size, table, ('darwinboot-memory-floor', value)))[0], name
+    assert not parse_all(chosen(size, table, floor, floor))[0], 'duplicate floor'
+    assert not parse_all(chosen(size, table, zero, zero))[0], 'duplicate empty floor'
+    assert not parse_all(node('device-tree', [floor], [node('chosen', [size, table])]))[0], 'floor in the root node'
+    assert not parse_all(node('device-tree', children=[node('chosen', [size, table], [node('memory-map', [floor])])]))[0], 'floor in memory-map'
+    assert not parse_all(node('device-tree', children=[node('chosen', [size, table, floor]), node('chosen', [floor])]))[0], 'second chosen node'
+    assert not parse_all(chosen(size, floor))[0], 'a floor without the table'
+    print(f'PASS: window size, floor, excluded-range table and loader input record of /chosen, '
+          f'{len(refused) + 4 + len(refused_records) + 3 + len(refused_floors) + 6} refusal cases')

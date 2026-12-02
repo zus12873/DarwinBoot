@@ -27,6 +27,13 @@ may request it. Before the hand-off every usable range leaves the data cache, as
 the firmware must keep free memory mapped; excluded ranges are never touched. With 4 KiB pages XNU's bootstrap
 tables map at most 6 GiB, which bounds the window. The excluded-range hand-off has not run on hardware.
 
+`/chosen/darwinboot-memory-floor`, one 64-bit value, is the lowest address the window may start at: only the part
+of a free run at or above it offers a start, so the window can sit at the top of a DRAM bank and leave the memory
+below it to a kernel that adopts memory below the window. The start is still aligned to the kernel's 2 MiB block.
+0 or no property is no floor. A floor needs the excluded-range table; a tree with a floor and no table is refused.
+When no free run at or above the floor holds the head, the loader stops with `NO WINDOW ... FLOOR ...` instead of
+going below it. With a floor the loader prints `DARWINBOOT: window floor=... start=...`. Not run on hardware.
+
 With `/chosen/darwinboot-loader-inputs`, two empty 32-byte records, the loader records where its own inputs lie
 in the firmware's memory map: the payload RAM disk, which is the range the first-stage boot loader's device tree
 names as the initrd (found through the entry argument HOB of the firmware's SEC phase, and verified when the boot
