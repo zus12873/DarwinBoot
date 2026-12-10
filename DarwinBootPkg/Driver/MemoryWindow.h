@@ -168,7 +168,7 @@ DarwinWindowUsable (CONST VOID *Map, UINTN MapSize, UINTN Stride, UINT64 Base, U
 // failed can ask for the next; MAX_UINT64 as SkipUsable ranks before every start. Returns 0 when there is none.
 STATIC
 UINT64
-DarwinWindowStart (
+DarwinWindowStartFloor (
   CONST VOID  *Map,
   UINTN       MapSize,
   UINTN       Stride,
@@ -176,6 +176,7 @@ DarwinWindowStart (
   UINT64      Offset,
   UINT64      Head,
   UINT64      Size,
+  UINT64      Floor,
   UINT64      SkipUsable,
   UINT64      SkipAddress,
   UINT64      *Usable
@@ -192,8 +193,9 @@ DarwinWindowStart (
   *Usable = 0;
   if ((Head == 0) || (Head > Size)) { return 0; }
   for (Index = 0; Index + Stride <= MapSize; Index += Stride) {
-    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index), TRUE, &Start, &End) ||
-        (Start > MAX_UINT64 - 2 * Block)) { continue; }
+    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index), TRUE, &Start, &End)) { continue; }
+    if (Start < Floor) { Start = Floor; }
+    if ((Start >= End) || (Start > MAX_UINT64 - 2 * Block)) { continue; }
     Candidate = ((Start + Block - 1) & ~(Block - 1)) + Offset;
     if ((Candidate >= End) || (Candidate > MAX_UINT64 - Size) ||
         (DarwinRunEnd (Map, MapSize, Stride, TRUE, Candidate, Candidate + Head) != Candidate + Head)) { continue; }
@@ -205,6 +207,23 @@ DarwinWindowStart (
     }
   }
   return Best;
+}
+static inline
+UINT64
+DarwinWindowStart (
+  CONST VOID  *Map,
+  UINTN       MapSize,
+  UINTN       Stride,
+  UINT64      Block,
+  UINT64      Offset,
+  UINT64      Head,
+  UINT64      Size,
+  UINT64      SkipUsable,
+  UINT64      SkipAddress,
+  UINT64      *Usable
+  )
+{
+  return DarwinWindowStartFloor (Map, MapSize, Stride, Block, Offset, Head, Size, 0, SkipUsable, SkipAddress, Usable);
 }
 
 STATIC UINT64 DarwinRangeBase (CONST UINT8 *Table, UINTN Index) { return ReadUnaligned64 ((CONST UINT64 *)(Table + 16 * Index)); }
@@ -434,13 +453,14 @@ DarwinOutsideRanges (
 // when the high bank holds at least 1 GiB of usable memory; otherwise returns FallbackSize.
 STATIC
 UINT64
-DarwinDynamicHighWindowSize (
+DarwinDynamicHighWindowSizeFloor (
   CONST VOID  *Map,
   UINTN       MapSize,
   UINTN       Stride,
   UINT64      Block,
   UINT64      MinWindow,
   UINT64      MaxWindow,
+  UINT64      Floor,
   UINT64      FallbackSize,
   UINT64      *OutMinStart,
   UINT64      *OutMaxEnd,
@@ -450,6 +470,7 @@ DarwinDynamicHighWindowSize (
   UINTN    Offset;
   UINT64   Start;
   UINT64   End;
+  UINT64   MinBase;
   UINT64   MinStart;
   UINT64   MaxEnd;
   UINT64   Usable;
@@ -458,6 +479,7 @@ DarwinDynamicHighWindowSize (
   UINT64   Span;
   BOOLEAN  Found;
 
+  MinBase = (Floor > 0x100000000ULL) ? Floor : 0x100000000ULL;
   MinStart = MAX_UINT64;
   MaxEnd = 0;
   Usable = 0;
@@ -469,11 +491,12 @@ DarwinDynamicHighWindowSize (
     return FallbackSize;
   }
   for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
-    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), FALSE, &Start, &End)) {
+    // Upstream DarwinBoot PR #9: include reclaimable EfiBootServicesData/Code when sizing the high bank.
+    if (!DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), TRUE, &Start, &End)) {
       continue;
     }
-    if (End <= 0x100000000ULL) { continue; }
-    if (Start < 0x100000000ULL) { Start = 0x100000000ULL; }
+    if (End <= MinBase) { continue; }
+    if (Start < MinBase) { Start = MinBase; }
     if (Start < MinStart) { MinStart = Start; }
     if (End > MaxEnd) { MaxEnd = End; }
     Usable += End - Start;
@@ -494,5 +517,22 @@ DarwinDynamicHighWindowSize (
     return FallbackSize;
   }
   return Span;
+}
+static inline
+UINT64
+DarwinDynamicHighWindowSize (
+  CONST VOID  *Map,
+  UINTN       MapSize,
+  UINTN       Stride,
+  UINT64      Block,
+  UINT64      MinWindow,
+  UINT64      MaxWindow,
+  UINT64      FallbackSize,
+  UINT64      *OutMinStart,
+  UINT64      *OutMaxEnd,
+  UINT64      *OutUsable
+  )
+{
+  return DarwinDynamicHighWindowSizeFloor (Map, MapSize, Stride, Block, MinWindow, MaxWindow, 0, FallbackSize, OutMinStart, OutMaxEnd, OutUsable);
 }
 #endif

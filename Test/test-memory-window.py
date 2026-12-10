@@ -90,6 +90,10 @@ UINT64 start(const void *map, size_t size, size_t stride, UINT64 offset, UINT64 
              UINT64 skip_usable, UINT64 skip_address, UINT64 *usable) {
   return DarwinWindowStart(map, size, stride, 0x200000, offset, head, window, skip_usable, skip_address, usable);
 }
+UINT64 start_floor(const void *map, size_t size, size_t stride, UINT64 offset, UINT64 head, UINT64 window,
+                   UINT64 floor, UINT64 skip_usable, UINT64 skip_address, UINT64 *usable) {
+  return DarwinWindowStartFloor(map, size, stride, 0x200000, offset, head, window, floor, skip_usable, skip_address, usable);
+}
 size_t exclusions(const void *map, size_t size, size_t stride, UINT64 base, UINT64 window, UINT8 *table,
                   size_t capacity, UINT64 *excluded) {
   return DarwinWindowExclusions(map, size, stride, base, window, table, capacity, excluded);
@@ -100,6 +104,9 @@ UINT64 run_end(const void *map, size_t size, size_t stride, int free_only, UINT6
 UINT64 reserve(UINT64 window) { return DARWIN_WINDOW_RESERVE(window); }
 size_t outside(const void *map, size_t size, size_t stride, UINT8 *table, UINT64 *bytes) {  /* tested in test-memory-outside.py */
   return DarwinOutsideRanges(map, size, stride, 0, 0, 0x10000, 0x100000, table, 0, bytes);
+}
+UINT64 dyn_high(const void *m, size_t s, size_t t, UINT64 floor) {
+  return DarwinDynamicHighWindowSizeFloor(m, s, t, 0x200000ULL, 0x10000000ULL, 0x400000000ULL, floor, 0x180000000ULL, NULL, NULL, NULL);
 }
 UINT64 unused_dyn(const void *m, size_t s, size_t t) { return DarwinDynamicHighWindowSize(m, s, t, 0x200000ULL, 0x10000000ULL, 0x400000000ULL, 0, NULL, NULL, NULL); }
 ''')
@@ -116,6 +123,10 @@ UINT64 unused_dyn(const void *m, size_t s, size_t t) { return DarwinDynamicHighW
     lib.run_end.argtypes = [ctypes.c_char_p, size_t, size_t, ctypes.c_int, u64, u64]
     lib.reserve.restype = u64
     lib.reserve.argtypes = [u64]
+    lib.start_floor.restype = u64
+    lib.start_floor.argtypes = [ctypes.c_char_p, size_t, size_t, u64, u64, u64, u64, u64, u64, ctypes.POINTER(u64)]
+    lib.dyn_high.restype = u64
+    lib.dyn_high.argtypes = [ctypes.c_char_p, size_t, size_t, u64]
 
     def start(descriptors, offset, head, size, skip=(MAX, 0)):
         """(address, usable bytes); skip is the (usable bytes, address) of the start to rank after."""
@@ -227,4 +238,15 @@ UINT64 unused_dyn(const void *m, size_t s, size_t t) { return DarwinDynamicHighW
         # The head is never given up: joining only ever spans from one excluded range to the next.
         if expected:
             assert small[0][0] == expected[0][0]
+    # PR #9 (EfiBootServicesData included in dynamic high-bank sizing) + 12 GiB floor (0x8C0000000..0xB00000000 = 9 GiB).
+    m12 = pack([
+        (FREE, 0x80000000, 0x80000000),
+        (FREE, 0x880000000, 0x39D00000),
+        (FREE, 0x8C0000000, 0x200000000),
+        (BS_DATA, 0xAC0000000, 0x40000000),
+    ])
+    assert lib.dyn_high(m12, len(m12), STRIDE, 0) == 0x280000000
+    assert lib.dyn_high(m12, len(m12), STRIDE, 0x8C0000000) == 0x240000000
+    usable_f = u64()
+    assert lib.start_floor(m12, len(m12), STRIDE, 0, 128 * MIB, 0x240000000, 0x8C0000000, MAX, 0, ctypes.byref(usable_f)) == 0x8C0000000
     print('PASS: window start by usable memory, excluded-range table, table overflow, 400 random maps against the model')

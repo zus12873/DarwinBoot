@@ -32,11 +32,11 @@ static UINT32 U32(const void *p) { UINT32 v; memcpy(&v, p, 4); return v; }
 static UINT64 U64(const void *p) { UINT64 v; memcpy(&v, p, 8); return v; }
 '''
 entry = '''
-int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
+int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINT64 *floor, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
   UINTN at = 0, ramdisk = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
   BOOLEAN packed = FALSE;
-  *window = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
-  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, &packed, excluded, capacity, inputs) && at == size;
+  *window = 0; *floor = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
+  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, floor, &packed, excluded, capacity, inputs) && at == size;
 }
 '''
 
@@ -55,14 +55,13 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all', '-shared', '-fPIC',
                     '-I', str(driver), str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)
     lib = ctypes.CDLL(str(work / 'parser.dylib'))
-    lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
+    lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
                           ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
 
     def parse_all(tree):
-        window, excluded, capacity, inputs = ctypes.c_uint64(), ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_size_t()
-        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(excluded), ctypes.byref(capacity), ctypes.byref(inputs))
+        window, floor, excluded, capacity, inputs = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_size_t()
+        ok = lib.parse(tree, len(tree), ctypes.byref(window), ctypes.byref(floor), ctypes.byref(excluded), ctypes.byref(capacity), ctypes.byref(inputs))
         return bool(ok), window.value, excluded.value, capacity.value, inputs.value
-
     def parse(tree):
         return parse_all(tree)[:4]
 
@@ -75,6 +74,11 @@ with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     # A tree without the table keeps the single-run window.
     assert parse(chosen(size)) == (True, 0x180000000, none, 0)
     assert parse(chosen()) == (True, 0, none, 0)
+    # Floor parses valid 2 MiB-aligned address and rejects zero / unaligned / wrong length.
+    assert parse(chosen(size, ('darwinboot-memory-floor', struct.pack('<Q', 0x8C0000000))))[0] is True
+    assert parse(chosen(size, ('darwinboot-memory-floor', struct.pack('<Q', 0))))[0] is False
+    assert parse(chosen(size, ('darwinboot-memory-floor', struct.pack('<Q', 0x8C0001000))))[0] is False
+    assert parse(chosen(size, ('darwinboot-memory-floor', bytes(4))))[0] is False
     for slots in (1, 2, 64, 300):
         tree = chosen(size, ('darwinboot-memory-excluded', bytes(16 * slots)))
         ok, window, offset, capacity = parse(tree)
