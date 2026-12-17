@@ -84,9 +84,9 @@ _start:
   orr x9, x9, x15, lsl #32
   ldp w10, w15, [x14, #8]
   orr x10, x10, x15, lsl #32
-  cmp x10, #0x2000
+  cmp x10, #0x4000
   b.ne failed
-  tst x9, #0xfff
+  tst x9, #0x3fff
   b.ne failed
   cmp x9, x5
   b.ls failed
@@ -114,12 +114,12 @@ _start:
   orr x13, x13, x15, lsl #32
   cmp x13, #56
   b.ne failed
-  tst x12, #0xfff
+  tst x12, #0x3fff
   b.ne failed
-  add x14, x9, #0x1000
+  add x14, x9, #0x3000
   cmp x12, x14
   b.lo failed
-  add x14, x12, #0x1000
+  add x14, x12, #0x4000
   ldr x15, [x0, #32]
   cmp x14, x15
   b.hi failed

@@ -23,7 +23,9 @@
 #include "LoaderInputs.h"
 
 #define WINDOW_SIZE  SIZE_256MB
-#define BLOCK_SIZE   SIZE_2MB
+// 16 KiB XNU bootstrap tables use 32 MiB L2 blocks (and 4 KiB XNU uses 2 MiB L2 blocks).
+// 32 MiB is a multiple of 2 MiB, so aligning to 32 MiB satisfies both 4 KiB and 16 KiB kernels.
+#define BLOCK_SIZE   SIZE_32MB
 // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
 // below still bounds the kernel with everything placed after it.
 #define KERNEL_LIMIT SIZE_256MB
@@ -610,7 +612,7 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
 // leaves usable, so the firmware keeps the memory it needs until ExitBootServices.
 STATIC
 EFI_STATUS
-AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, UINT64 Floor, EFI_PHYSICAL_ADDRESS *Address)
+AllocateSpan (UINT64 WindowSize, UINT64 HeadSize, UINT64 Floor, EFI_PHYSICAL_ADDRESS *Address)
 {
   EFI_MEMORY_DESCRIPTOR *Map;
   EFI_STATUS            Status;
@@ -632,7 +634,7 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, UINT64 Floor, 
   SkipUsable = MAX_UINT64;
   SkipAddress = 0;
   for (;;) {
-    Candidate = DarwinWindowStartFloor (Map, Size, Stride, BLOCK_SIZE, Kernel->Base & (BLOCK_SIZE - 1), HeadSize, WindowSize,
+    Candidate = DarwinWindowStartFloor (Map, Size, Stride, BLOCK_SIZE, 0, HeadSize, WindowSize,
                                         Floor, SkipUsable, SkipAddress, &Usable);
     if (Candidate == 0) { Status = EFI_OUT_OF_RESOURCES; break; }
     SkipUsable = Usable;
@@ -649,8 +651,8 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, UINT64 Floor, 
 }
 
 // The image behind the kernel: boot arguments, device tree, RAM disk, trust caches, GPU addon, root policies.
-// Every boundary is aligned to at most 16 KiB, so the bytes used are the same at every address that has the
-// kernel's offset inside a 2 MiB block.
+// Every boundary is aligned to 16 KiB (covering both 4 KiB and 16 KiB XNU kernels), so the bytes used are
+// identical at every address that has the kernel's offset inside a 32 MiB block.
 STATIC
 VOID
 PlaceImage (
@@ -665,9 +667,9 @@ PlaceImage (
   )
 {
   Layout->Args = ALIGN_VALUE (Address + Kernel->End - Kernel->Base, SIZE_16KB);
-  Layout->Tree = Layout->Args + EFI_PAGE_SIZE;
-  Layout->Ramdisk = ALIGN_VALUE (Layout->Tree + TreeSize, EFI_PAGE_SIZE);
-  Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;
+  Layout->Tree = Layout->Args + SIZE_16KB;
+  Layout->Ramdisk = ALIGN_VALUE (Layout->Tree + TreeSize, SIZE_16KB);
+  Layout->TrustCache = ALIGN_VALUE (Layout->Ramdisk + RamdiskBytes, SIZE_16KB);
   Layout->Addon = ALIGN_VALUE (Layout->TrustCache + TrustCacheSize, SIZE_16KB);
   Layout->Policy = ALIGN_VALUE (Layout->Addon + AddonSize, SIZE_16KB);
   Layout->Used = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB) - Address;
@@ -998,6 +1000,8 @@ Boot (
   UINTN                           ExcludedCount;
   UINT8                           *Excluded;
   UINT64                          HeadSize;
+  UINT64                          HeadPrefix;
+  UINT64                          EntryAddress;
   UINT64                          Allocated;
   UINT64                          Cursor;
   UINTN                           InputsOffset;
@@ -1051,6 +1055,7 @@ Boot (
   Address = 0;
   Allocated = 0;
   HeadSize = 0;
+  HeadPrefix = 0;
   Excluded = NULL;
   ExcludedCount = 0;
   Capacity = 0;
@@ -1148,13 +1153,17 @@ Boot (
   }
   Status = ReadBootVideo (Video);
   if (EFI_ERROR (Status)) { goto Fail; }
-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, SIZE_16KB);
   if (ExcludedOffset == MAX_UINTN) {
     Status = AllocateWindow (&Kernel, WindowSize, &Address);
     Allocated = WindowSize;
   } else {
     UINT64  ConfigWindowSize;
 
+    // Own the conventional RAM from the start of the first 32 MiB L2 block while keeping
+    // the kernel loaded at its matching offset within that block. XNU's start.s and
+    // arm_vm_prot_finalize() release the leading prefix back to the VM after startup.
+    HeadPrefix = Kernel.Base & (BLOCK_SIZE - 1);
     ConfigWindowSize = WindowSize;
     if (!DarwinBootArgDisabled (CommandLine, "window-auto=0")) {
       EFI_MEMORY_DESCRIPTOR  *AutoMap;
@@ -1184,7 +1193,7 @@ Boot (
                     &HighMax,
                     &HighUsable
                     );
-        if (DarwinWindowSizeValid (DynSize) && (Kernel.Base <= MAX_UINT64 - DynSize)) {
+        if (DarwinWindowSizeValid (DynSize) && (Kernel.Base - HeadPrefix <= MAX_UINT64 - DynSize)) {
           WindowSize = DynSize;
           Print (L"DARWINBOOT: window auto 0x%lx (config 0x%lx, high 0x%lx..0x%lx usable 0x%lx)\n",
                  (UINT64)WindowSize, (UINT64)ConfigWindowSize, (UINT64)HighMin, (UINT64)HighMax, (UINT64)HighUsable);
@@ -1192,27 +1201,28 @@ Boot (
       }
       if (AutoMap != NULL) { FreePool (AutoMap); }
     }
-    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
-    HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
-    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, WindowFloor, &Address);
+    PlaceImage (BLOCK_SIZE + HeadPrefix, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+    HeadSize = ALIGN_VALUE (HeadPrefix + Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), SIZE_16KB);
+    Status = AllocateSpan (WindowSize, HeadSize, WindowFloor, &Address);
     if (EFI_ERROR (Status) && (WindowSize != ConfigWindowSize)) {
       Print (L"DARWINBOOT: window auto 0x%lx failed (%r), falling back to config 0x%lx\n",
              (UINT64)WindowSize, Status, (UINT64)ConfigWindowSize);
       WindowSize = ConfigWindowSize;
-      HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
-      Status = AllocateSpan (&Kernel, WindowSize, HeadSize, WindowFloor, &Address);
+      HeadSize = ALIGN_VALUE (HeadPrefix + Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), SIZE_16KB);
+      Status = AllocateSpan (WindowSize, HeadSize, WindowFloor, &Address);
     }
     Allocated = HeadSize;
   }
   if (EFI_ERROR (Status)) { goto Fail; }
-  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+  EntryAddress = Address + HeadPrefix + Kernel.Entry - Kernel.Base;
+  PlaceImage (Address + HeadPrefix, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
   ArgsAddress = Layout.Args;
   TreeAddress = Layout.Tree;
   RamdiskAddress = Layout.Ramdisk;
   TrustCacheAddress = Layout.TrustCache;
   AddonAddress = Layout.Addon;
   PolicyAddress = Layout.Policy;
-  Used = Layout.Used;
+  Used = HeadPrefix + Layout.Used;
   if (Used > WindowSize - BLOCK_SIZE) {
     Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
     Status = EFI_BAD_BUFFER_SIZE;
@@ -1220,19 +1230,19 @@ Boot (
   }
   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
   for (Index = 0; Index < Kernel.Count; Index++) {
-    CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
+    CopyMem ((VOID *)(UINTN)(Address + HeadPrefix + Kernel.Segments[Index].Address - Kernel.Base),
              (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
   }
   Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
   Args->Revision = 2;
   Args->Version = 2;
-  Args->VirtualBase = Kernel.Base;
+  Args->VirtualBase = Kernel.Base - HeadPrefix;
   Args->PhysicalBase = Address;
   Args->MemorySize = WindowSize;
   Args->MemorySizeActual = WindowSize;
   Args->TopOfKernelData = Address + Used;
   CopyMem (Args->Video, Video, sizeof (Video));
-  Args->DeviceTree = Kernel.Base + TreeAddress - Address;
+  Args->DeviceTree = Args->VirtualBase + TreeAddress - Address;
   Args->DeviceTreeLength = (UINT32)TreeSize;
   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
@@ -1273,8 +1283,8 @@ Boot (
     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
     if (EFI_ERROR (Status)) { goto Fail; }
   }
-  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx prefix=0x%lx\n",
+         Kernel.Base, Address + HeadPrefix, ArgsAddress, EntryAddress, (UINT64)WindowSize, HeadPrefix);
   ReleaseOutsidePayload = (InputsOffset != MAX_UINTN) && (OutsideOffset != MAX_UINTN) &&
                           !DarwinBootArgDisabled (CommandLine, "payload-disk-outside=0");
   OutsideBootServices = (OutsideOffset != MAX_UINTN) &&
@@ -1317,8 +1327,8 @@ Boot (
                        DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
       OutsideCount = DarwinOutsideRangesEx (
                        Map, MapSize, Stride, Address, WindowSize,
-                       OutsideBootServices ? EFI_PAGE_SIZE : SIZE_64KB,
-                       OutsideBootServices ? EFI_PAGE_SIZE : SIZE_1MB,
+                       OutsideBootServices ? SIZE_16KB : SIZE_64KB,
+                       OutsideBootServices ? SIZE_16KB : SIZE_1MB,
                        OutsideBootServices,
                        InputEx, InputExCount,
                        (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
@@ -1366,8 +1376,11 @@ Boot (
   // screen first. This is what stays visible if the kernel never draws.
   //
   DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
-  DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
-  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
+  DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address + HeadPrefix));
+  if (HeadPrefix != 0) {
+    DEBUG ((DEBUG_ERROR, "aperture va 0x%lx  pa 0x%lx  prefix 0x%lx\n", Args->VirtualBase, Address, HeadPrefix));
+  }
+  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", EntryAddress));
   DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
   if (Excluded != NULL) {
     DEBUG ((DEBUG_ERROR, "memory   usable 0x%lx  excluded ranges %lu\n", Args->MemorySizeActual, (UINT64)ExcludedCount));
@@ -1380,13 +1393,18 @@ Boot (
   }
   DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
   DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 4)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 8)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 12))));
+          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(EntryAddress)),
+          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(EntryAddress + 4)),
+          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(EntryAddress + 8)),
+          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(EntryAddress + 12))));
   DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
-  DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
-          READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+  {
+    UINT64  Mmfr0 = READ_SYSREG (id_aa64mmfr0_el1);
+    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB %a, 16 KiB %a)\n",
+            Mmfr0, Mmfr0 & 0xF,
+            (((Mmfr0 >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported",
+            (((Mmfr0 >> 20) & 0xF) != 0) ? "supported" : "NOT supported"));
+  }
   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green square in the bottom-right\ncorner marks the loader handoff before the kernel branch.\n"));
   for (Attempt = 0; Attempt < 3; Attempt++) {
@@ -1418,8 +1436,8 @@ Boot (
         }
         OutsideCount = DarwinOutsideRangesEx (
                          Map, MapSize, Stride, Address, WindowSize,
-                         OutsideBootServices ? EFI_PAGE_SIZE : SIZE_64KB,
-                         OutsideBootServices ? EFI_PAGE_SIZE : SIZE_1MB,
+                         OutsideBootServices ? SIZE_16KB : SIZE_64KB,
+                         OutsideBootServices ? SIZE_16KB : SIZE_1MB,
                          OutsideBootServices,
                          InputEx, InputExCount,
                          (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
@@ -1433,7 +1451,7 @@ Boot (
     Status = gBS->ExitBootServices (mImage, Key);
     if (!EFI_ERROR (Status)) {
       if (Excluded == NULL) {
-        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+        DarwinEnter (ArgsAddress, EntryAddress, Address, WindowSize, Video[0], Video[2] * Video[4]);
         CpuDeadLoop ();
       }
       // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
@@ -1444,7 +1462,7 @@ Boot (
         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
       }
       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
+      DarwinEnter (ArgsAddress, EntryAddress, Address, HeadSize, Video[0], Video[2] * Video[4]);
       CpuDeadLoop ();
     }
     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
